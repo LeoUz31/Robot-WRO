@@ -1,0 +1,268 @@
+╔═══════════════════════════════════════════════════════════════════════════╗
+║          GUÍA DE CALIBRACIÓN DE UMBRALES - ESP32-CAM COLOR               ║
+╚═══════════════════════════════════════════════════════════════════════════╝
+
+📋 INTRODUCCIÓN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+La precisión del reconocimiento de colores depende CRÍTICAMENTE de:
+  ✓ Iluminación del ambiente (natural, LED, halógena, etc.)
+  ✓ Temperatura de color de la luz (luz cálida vs fría)
+  ✓ Distancia del objeto a la cámara
+  ✓ Reflectividad del material del objeto
+
+Esta guía te ayudará a ajustar los umbrales RGB para tu entorno específico.
+
+
+🔧 PASO 1: OBTENER VALORES RGB REALES DE TUS OBJETOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+1. Carga el sketch en tu ESP32-CAM
+2. Abre el Monitor Serial (115200 baudios)
+3. Coloca cada objeto de color frente a la cámara (centro de la imagen)
+4. Observa la línea que dice: "📊 RGB detectado: R=XXX, G=XXX, B=XXX"
+5. Anota los valores para cada color:
+
+   Ejemplo de valores reales en mi setup:
+   
+   🔵 AZUL    → R=30,  G=80,  B=180
+   🟡 AMARILLO → R=200, G=190, B=40
+   🟢 VERDE    → R=50,  G=170, B=60
+   ⚪ BLANCO   → R=210, G=210, B=210
+
+
+🎯 PASO 2: AJUSTAR UMBRALES EN EL CÓDIGO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Localiza estas líneas en el sketch (aproximadamente líneas 35-55):
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│ // UMBRALES DE RECONOCIMIENTO DE COLORES (RGB)                          │
+│                                                                          │
+│ #define THRESHOLD_BLUE_MIN   100                                        │
+│ #define THRESHOLD_GREEN_MIN  100                                        │
+│ #define THRESHOLD_YELLOW_R_MIN  150                                     │
+│ #define THRESHOLD_YELLOW_G_MIN  150                                     │
+│ #define THRESHOLD_YELLOW_B_MAX  100                                     │
+│ #define THRESHOLD_WHITE_MIN  180                                        │
+│ #define COLOR_TOLERANCE 40                                              │
+└─────────────────────────────────────────────────────────────────────────┘
+
+🔵 PARA AJUSTAR EL AZUL:
+   ────────────────────────────────────────────────────────────────────
+   Objetivo: El canal B (azul) debe ser alto, R y G bajos
+   
+   Si tu azul tiene R=30, G=80, B=180 (ejemplo):
+   
+   → Ajusta: #define THRESHOLD_BLUE_MIN   140
+             (80% del valor B observado → 180 * 0.8 = 144)
+   
+   La lógica verifica: B > THRESHOLD_BLUE_MIN && 
+                        B > R + COLOR_TOLERANCE &&
+                        B > G + COLOR_TOLERANCE
+
+🟡 PARA AJUSTAR EL AMARILLO:
+   ────────────────────────────────────────────────────────────────────
+   Objetivo: R alto, G alto, B bajo
+   
+   Si tu amarillo tiene R=200, G=190, B=40 (ejemplo):
+   
+   → Ajusta: #define THRESHOLD_YELLOW_R_MIN  160
+             #define THRESHOLD_YELLOW_G_MIN  150
+             #define THRESHOLD_YELLOW_B_MAX  80
+   
+   Usa el 80% del valor más bajo entre R y G como mínimo
+   Usa el 120% del valor B como máximo permitido
+
+🟢 PARA AJUSTAR EL VERDE:
+   ────────────────────────────────────────────────────────────────────
+   Objetivo: G alto, R y B bajos
+   
+   Si tu verde tiene R=50, G=170, B=60 (ejemplo):
+   
+   → Ajusta: #define THRESHOLD_GREEN_MIN  130
+             (80% del valor G → 170 * 0.8 = 136)
+
+⚪ PARA AJUSTAR EL BLANCO:
+   ────────────────────────────────────────────────────────────────────
+   Objetivo: R, G y B todos altos y similares
+   
+   Si tu blanco tiene R=210, G=210, B=210 (ejemplo):
+   
+   → Ajusta: #define THRESHOLD_WHITE_MIN  170
+             (80% del valor más bajo → 210 * 0.8 = 168)
+
+
+⚙️ PASO 3: AJUSTAR LA TOLERANCIA (COLOR_TOLERANCE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+La variable COLOR_TOLERANCE define cuánto debe dominar un canal sobre otros.
+
+   ⚠️ PROBLEMA: Confunde colores (ej: verde detectado como azul)
+      SOLUCIÓN: AUMENTA COLOR_TOLERANCE a 50 o 60
+   
+   ⚠️ PROBLEMA: No detecta nada ("Color no reconocido" siempre)
+      SOLUCIÓN: DISMINUYE COLOR_TOLERANCE a 30 o 25
+
+
+💡 PASO 4: COMPENSAR CONDICIONES DE ILUMINACIÓN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│ ILUMINACIÓN CÁLIDA (bombillas amarillas/anaranjadas):                   │
+│  • Los colores tendrán más componente R (rojo)                          │
+│  • SOLUCIÓN: Reduce THRESHOLD_YELLOW_R_MIN y aumenta tolerancias        │
+└─────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│ ILUMINACIÓN FRÍA (luz LED blanca azulada):                              │
+│  • Los colores tendrán más componente B (azul)                          │
+│  • SOLUCIÓN: Reduce THRESHOLD_BLUE_MIN ligeramente                      │
+└─────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│ POCA LUZ (penumbra):                                                    │
+│  • Todos los valores RGB serán más bajos                                │
+│  • SOLUCIÓN: Reduce TODOS los umbrales proporcionalmente (ej: 60%)      │
+│  • O aumenta la ganancia de la cámara modificando:                      │
+│    s->set_agc_gain(s, 5);  // En la función inicializarCamara()        │
+└─────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│ LUZ EXCESIVA (sobreexposición):                                         │
+│  • Los colores se "lavan" y parecen blancos                             │
+│  • SOLUCIÓN: Reduce exposición modificando:                             │
+│    s->set_aec_value(s, 200);  // Agregar en inicializarCamara()        │
+│    s->set_exposure_ctrl(s, 0); // Desactivar auto-exposición           │
+└─────────────────────────────────────────────────────────────────────────┘
+
+
+🔬 PASO 5: CALIBRACIÓN AVANZADA (OPCIONAL)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Si los ajustes RGB no son suficientes, puedes implementar conversión HSV:
+
+   HSV (Hue-Saturation-Value) es más robusto ante cambios de iluminación.
+   
+   Fórmula de conversión RGB → HSV:
+   
+   float r_norm = R / 255.0;
+   float g_norm = G / 255.0;
+   float b_norm = B / 255.0;
+   
+   float max_val = max(max(r_norm, g_norm), b_norm);
+   float min_val = min(min(r_norm, g_norm), b_norm);
+   float delta = max_val - min_val;
+   
+   // Calcular HUE (tono)
+   float hue = 0;
+   if (delta > 0) {
+     if (max_val == r_norm) {
+       hue = 60 * fmod(((g_norm - b_norm) / delta), 6);
+     } else if (max_val == g_norm) {
+       hue = 60 * (((b_norm - r_norm) / delta) + 2);
+     } else {
+       hue = 60 * (((r_norm - g_norm) / delta) + 4);
+     }
+   }
+   if (hue < 0) hue += 360;
+   
+   Rangos de HUE aproximados:
+   • ROJO:     0-20° o 340-360°
+   • AMARILLO: 40-70°
+   • VERDE:    90-150°
+   • AZUL:     200-260°
+
+
+📊 VALORES DE REFERENCIA TÍPICOS (Orientativos)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Iluminación LED blanca neutra, distancia 20cm:
+
+   AZUL puro    → R:  20-50   | G:  30-90  | B: 150-220
+   AMARILLO     → R: 180-240  | G: 170-230 | B:  20-80
+   VERDE puro   → R:  20-70   | G: 140-210 | B:  30-90
+   BLANCO puro  → R: 180-240  | G: 180-240 | B: 180-240
+
+
+🛠️ TROUBLESHOOTING (Solución de Problemas)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+╔════════════════════════════════════════════════════════════════════════╗
+║ PROBLEMA: "Color no reconocido" constantemente                        ║
+╠════════════════════════════════════════════════════════════════════════╣
+║ ✓ Verifica valores RGB en Monitor Serial                              ║
+║ ✓ Reduce umbrales a 70-80% de valores observados                      ║
+║ ✓ Reduce COLOR_TOLERANCE a 25-30                                      ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════════════════╗
+║ PROBLEMA: Confunde colores (azul detectado como blanco, etc.)         ║
+╠════════════════════════════════════════════════════════════════════════╣
+║ ✓ Aumenta COLOR_TOLERANCE a 50-60                                     ║
+║ ✓ Verifica que los umbrales sean más restrictivos                     ║
+║ ✓ Mejora la iluminación del entorno (evita sombras)                   ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════════════════╗
+║ PROBLEMA: Detección inestable (parpadea entre colores)                ║
+╠════════════════════════════════════════════════════════════════════════╣
+║ ✓ Aumenta el delay() en el loop a 1000ms                              ║
+║ ✓ Implementa promediado temporal (3-5 lecturas)                       ║
+║ ✓ Estabiliza la iluminación (evita luces parpadeantes)                ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════════════════╗
+║ PROBLEMA: Imagen muy oscura o muy clara                               ║
+╠════════════════════════════════════════════════════════════════════════╣
+║ ✓ Ajusta brillo: s->set_brightness(s, 1);  // -2 a +2                ║
+║ ✓ Ajusta exposición: s->set_aec_value(s, 400); // 0-1200             ║
+║ ✓ Controla ganancia: s->set_agc_gain(s, 3); // 0-30                  ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+
+📝 EJEMPLO COMPLETO DE CALIBRACIÓN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Escenario: Oficina con luz LED blanca, objetos de plástico a 15cm
+
+Paso 1 - Valores observados:
+   🔵 Objeto azul    → R=25,  G=75,  B=185
+   🟡 Objeto amarillo → R=210, G=200, B=35
+   🟢 Objeto verde   → R=45,  G=175, B=55
+   ⚪ Papel blanco    → R=220, G=220, B=220
+
+Paso 2 - Cálculo de umbrales (80% regla):
+   THRESHOLD_BLUE_MIN     = 185 * 0.8 = 148
+   THRESHOLD_YELLOW_R_MIN = 200 * 0.8 = 160
+   THRESHOLD_YELLOW_G_MIN = 200 * 0.8 = 160
+   THRESHOLD_YELLOW_B_MAX = 35 * 1.2  = 42
+   THRESHOLD_GREEN_MIN    = 175 * 0.8 = 140
+   THRESHOLD_WHITE_MIN    = 220 * 0.8 = 176
+   COLOR_TOLERANCE        = 40 (mantener inicial)
+
+Paso 3 - Modificar código:
+   #define THRESHOLD_BLUE_MIN     148
+   #define THRESHOLD_GREEN_MIN    140
+   #define THRESHOLD_YELLOW_R_MIN 160
+   #define THRESHOLD_YELLOW_G_MIN 160
+   #define THRESHOLD_YELLOW_B_MAX 42
+   #define THRESHOLD_WHITE_MIN    176
+   #define COLOR_TOLERANCE        40
+
+Paso 4 - Prueba y ajuste fino:
+   Si funciona bien → ¡Listo!
+   Si falla → Ajusta +/- 10 puntos en los umbrales problemáticos
+
+
+═══════════════════════════════════════════════════════════════════════════
+
+✅ CONCLUSIÓN
+
+La calibración es iterativa. Comienza con los valores por defecto, observa 
+los RGB reales de tus objetos, calcula umbrales al 80%, prueba, y ajusta.
+
+En ambientes con luz variable, considera desactivar el balance de blancos
+automático y fijar parámetros manualmente para mayor consistencia.
+
+═══════════════════════════════════════════════════════════════════════════
