@@ -1,0 +1,541 @@
+================================================================================
+DOCUMENTO TÉCNICO - SISTEMA DE ESCANEO DE COLORES WRO ROBOMISSION 2026
+Módulo: ESP32-CAM (AI-Thinker) | Versión: 2.0
+================================================================================
+
+ÍNDICE
+──────
+  1. Descripción General del Sistema
+  2. Hardware y Conexiones
+  3. Diagrama de Flujo: Paso a Paso Explicado
+  4. Algoritmo de Detección de Color (RGB565)
+  5. Lógica de Filtrado por Tamaño y Posición X
+  6. Ordenamiento de Izquierda a Derecha
+  7. Protocolo I2C: Mapa de Bits y Trama
+  8. Modo de Ahorro de Energía
+  9. Calibración en Cancha
+ 10. Tabla de Errores y Soluciones
+
+================================================================================
+SECCIÓN 1: DESCRIPCIÓN GENERAL DEL SISTEMA
+================================================================================
+
+Este sistema convierte el módulo ESP32-CAM en un sensor de visión inteligente
+para robots de competición WRO RoboMission. Sus responsabilidades son:
+
+  a) Capturar frames de video en formato RGB565 (color real, sin compresión).
+  b) Analizar una cuadrícula de celdas (3×3) que corresponde al mosaico WRO.
+  c) Clasificar cada celda en uno de 4 colores: AZUL, AMARILLO, VERDE, BLANCO.
+  d) Ordenar los objetos detectados de izquierda a derecha según su posición X.
+  e) Empaquetar el resultado y enviarlo al controlador principal (LEGO/Arduino)
+     mediante el protocolo I2C.
+  f) Apagar la cámara y el Wi-Fi para ahorrar energía al terminar.
+
+El ESP32-CAM opera como SLAVE I2C, esperando que el maestro solicite los datos.
+También puede operar como MASTER I2C temporal para enviar los datos activamente.
+
+
+================================================================================
+SECCIÓN 2: HARDWARE Y CONEXIONES
+================================================================================
+
+MÓDULO: AI-Thinker ESP32-CAM con sensor OV2640 o OV3660.
+
+PINES UTILIZADOS:
+┌─────────────────────┬───────────┬──────────────────────────────────────────┐
+│ Función             │ GPIO      │ Nota                                     │
+├─────────────────────┼───────────┼──────────────────────────────────────────┤
+│ I2C SDA             │ GPIO 14   │ Con resistencia pull-up de 4.7 kΩ a 3.3V │
+│ I2C SCL             │ GPIO 15   │ Con resistencia pull-up de 4.7 kΩ a 3.3V │
+│ Cámara (múltiples)  │ Ver código│ Definidos en constantes Y2-Y9, XCLK, etc.│
+│ Serial Debug        │ TX0/RX0   │ 115200 baudios                            │
+└─────────────────────┴───────────┴──────────────────────────────────────────┘
+
+NOTA IMPORTANTE: Se evitan los GPIO 12 y 13 para I2C porque en el ESP32-CAM
+afectan el modo de arranque (boot mode). El GPIO 12 en HIGH durante el boot
+causa que el chip arranque en modo de descarga de firmware y no ejecute el
+código normal.
+
+VELOCIDAD I2C: 400 kHz (Fast Mode). El maestro debe configurarse a la misma
+velocidad o menor. No usar velocidades superiores sin verificar integridad.
+
+ALIMENTACIÓN: El ESP32-CAM requiere 5V/500mA mínimo. Durante la captura de
+frames la corriente puede superar 300 mA. Usar fuente dedicada o LDO.
+
+
+================================================================================
+SECCIÓN 3: DIAGRAMA DE FLUJO - PASO A PASO EXPLICADO
+================================================================================
+
+PASO 1 → INICIO DE LA SUBRUTINA
+  El controlador maestro envía una señal (por I2C o GPIO) indicando al
+  ESP32-CAM que debe iniciar el escaneo. En el código de prueba autónoma,
+  esto ocurre automáticamente 3 segundos tras el arranque.
+
+  Función: setup() + loop() → ejecutarSubrutinaEscaneo()
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 2 → ALINEAR ROBOT FRENTE A LA MUESTRA
+  Se asume que el robot ya está posicionado correctamente frente al mosaico.
+  Este paso es responsabilidad del controlador principal (LEGO/Arduino).
+  El ESP32-CAM simplemente espera la señal de inicio.
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 3 → ACTIVAR ALGORITMO DE VISIÓN ARTIFICIAL
+  La cámara ya está inicializada desde el setup(). En este paso se configuran
+  los parámetros del sensor (exposición, contraste, saturación) a valores
+  óptimos para la detección de color bajo luz artificial de competición.
+
+  Función: inicializarCamara() con set_exposure_ctrl, set_saturation, etc.
+
+  El formato de captura es RGB565 (NO JPEG) porque:
+  - JPEG es comprimido con pérdida y distorsiona los colores.
+  - RGB565 da acceso directo a los valores R, G, B de cada píxel.
+  - QVGA (320×240) es suficiente para distinguir mosaicos WRO a ~20 cm.
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 4 → CAPTURAR FRAME DE VIDEO
+  Se llama a esp_camera_fb_get() que retorna un puntero a la estructura
+  camera_fb_t con:
+  - buf    : Puntero al buffer de píxeles en RAM (RGB565)
+  - len    : Tamaño total en bytes (320×240×2 = 153.600 bytes)
+  - width  : Ancho del frame (320)
+  - height : Alto del frame (240)
+
+  CRÍTICO: Cada frame que se captura con fb_get() DEBE liberarse con
+  esp_camera_fb_return(fb) para devolver la memoria. No hacerlo causa
+  desbordamiento de heap y el sistema se congela.
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 5 → CONDICIONAL: ¿SE DETECTAN COLORES?
+  Tras analizar todas las celdas de la cuadrícula, se evalúa si al menos
+  UN objeto fue clasificado con un color válido (distinto de NO_RECONOCIDO).
+
+  SI hay objetos válidos → continuar al PASO 6.
+  NO hay objetos válidos → ajustar exposición e intentar de nuevo.
+
+  BUCLE DE REINTENTO:
+  - Máximo de intentos : MAX_REINTENTOS = 5
+  - Espera entre int.  : DELAY_REINTENTO_MS = 300 ms
+  - Ajuste automático  : La exposición aumenta en 150 unidades por intento
+                         (rango: 400 → 550 → 700 → 850 → 1000 → 1150 máx)
+  - Si se agotan los intentos: retorna false y el maestro recibe 0xEE (error).
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 6 → FILTRAR POR TAMAÑO Y POSICIÓN X
+  Ver Sección 5 para detalle completo.
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 7 → ORDENAR OBJETOS DE IZQUIERDA A DERECHA
+  Ver Sección 6 para detalle completo.
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 8 → IDENTIFICAR COLORES DE LA MATRIZ DEL MOSAICO
+  Ver Sección 4 para el algoritmo de clasificación.
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 9 → ENVIAR ID DE COLORES AL BLOQUE PRINCIPAL POR I2C
+  Ver Sección 7 para el protocolo completo.
+
+─────────────────────────────────────────────────────────────────────────────
+
+PASO 10 → FIN DE SUBRUTINA (Apagar cámara / Modo ahorro)
+  Ver Sección 8 para detalles del modo de ahorro de energía.
+
+
+================================================================================
+SECCIÓN 4: ALGORITMO DE DETECCIÓN DE COLOR (RGB565)
+================================================================================
+
+4.1 FORMATO RGB565
+──────────────────
+El sensor OV2640/OV3660 en modo RGB565 empaqueta cada píxel en 2 bytes:
+
+  Bit: 15 14 13 12 11 | 10  9  8  7  6  5 |  4  3  2  1  0
+       R4 R3 R2 R1 R0   G5 G4 G3 G2 G1 G0   B4 B3 B2 B1 B0
+       (5 bits rojo)     (6 bits verde)        (5 bits azul)
+
+Para convertir a RGB888 (0-255):
+  R8 = (R5 × 255) / 31  ≈  R5 × 8.226
+  G8 = (G6 × 255) / 63  ≈  G6 × 4.048
+  B8 = (B5 × 255) / 31  ≈  B5 × 8.226
+
+NOTA: El buffer llega en formato Little-Endian. El byte bajo está PRIMERO
+en memoria. Por eso el código hace:
+  uint16_t pixel = (buf[idx+1] << 8) | buf[idx];
+
+4.2 ZONA DE ANÁLISIS (CUADRÍCULA 3×3)
+──────────────────────────────────────
+El frame (320×240) se divide en una cuadrícula virtual de 3 columnas × 3 filas.
+Cada celda tiene una zona de muestreo de CELDA_WIDTH × CELDA_HEIGHT píxeles
+centrada en el punto medio de esa celda.
+
+  Distribución aproximada en un frame de 320×240 con FILTRO_X_MIN=20, MAX=300:
+
+  Zona X disponible: 280 píxeles → 280/3 ≈ 93 px por columna
+  Zona Y disponible: 240 píxeles → 240/3 = 80 px por fila
+
+  Centros de columna: X = 20+47=67, 67+93=160, 160+93=253
+  Centros de fila:    Y = 40, 120, 200
+
+  Zona de muestreo por celda: 40px × 30px (centrada en cada punto)
+
+4.3 PROMEDIO DE COLOR
+─────────────────────
+Para cada celda se calcula el promedio de R, G, B de todos sus píxeles.
+Esto hace el sistema robusto ante:
+  - Pequeñas variaciones de iluminación dentro del mosaico.
+  - Sombras de bordes o adhesivos sobre las piezas.
+  - Reflexiones especulares puntuales.
+
+4.4 CLASIFICACIÓN DE COLORES
+─────────────────────────────
+El orden de evaluación es deliberado y crítico:
+
+  1. BLANCO primero: porque tiene los 3 canales altos. Si se evaluara después
+     de amarillo, algunos blancos con tono ligeramente cálido serían
+     detectados como amarillos.
+
+     Condición: R>160 AND G>160 AND B>160 AND (max-min)<45
+     La diferencia máxima entre canales (45) asegura que el color sea
+     "neutro" y no tenga dominancia de ningún canal.
+
+  2. AMARILLO segundo: porque su característica más fuerte (B bajo) puede
+     evitar confusión con blanco. R y G altos, B bajo.
+
+     Condición: R>160 AND G>150 AND B<90 AND R>B+60 AND G>B+50
+
+  3. AZUL: B dominante con margen claro sobre los otros dos canales.
+
+     Condición: B>120 AND B>R+50 AND B>G+50
+
+  4. VERDE: G dominante con margen sobre R y B.
+
+     Condición: G>100 AND G>R+40 AND G>B+40
+
+  5. NO_RECONOCIDO: Si no cumple ninguna condición anterior.
+
+TABLA DE REFERENCIA DE VALORES RGB ESPERADOS (condiciones típicas WRO):
+┌──────────┬───────┬───────┬───────┬──────────────────────────────┐
+│ Color    │   R   │   G   │   B   │ Notas                        │
+├──────────┼───────┼───────┼───────┼──────────────────────────────┤
+│ BLANCO   │ 190+ │ 185+ │ 180+ │ Los 3 canales muy similares  │
+│ AMARILLO │ 200+ │ 180+ │ <70  │ Sin azul, rojo+verde intenso │
+│ AZUL     │ <100 │ <100 │ 160+ │ Solo canal azul dominante    │
+│ VERDE    │ <110 │ 150+ │ <110 │ Solo canal verde dominante   │
+└──────────┴───────┴───────┴───────┴──────────────────────────────┘
+
+IMPORTANTE: Estos valores DEBEN recalibrarse en la cancha con la iluminación
+real del evento. Ver Sección 9 para el procedimiento de calibración.
+
+
+================================================================================
+SECCIÓN 5: LÓGICA DE FILTRADO POR TAMAÑO Y POSICIÓN X
+================================================================================
+
+El filtrado tiene dos capas independientes que una celda debe SUPERAR AMBAS
+para ser considerada un objeto válido:
+
+5.1 FILTRO DE POSICIÓN X
+─────────────────────────
+Define una "zona válida" horizontal del frame donde se espera encontrar el
+mosaico. Descarta celdas cuyos centros caigan fuera de esta zona.
+
+  FILTRO_X_MIN = 20   (columna 20 desde el borde izquierdo)
+  FILTRO_X_MAX = 300  (columna 300 desde el borde izquierdo)
+
+¿Por qué? El fondo del campo de competición puede tener elementos de color
+(marcas del suelo, bordes de la arena) cerca de los bordes del frame.
+Los 20 primeros y los últimos 20 píxeles horizontales se excluyen para
+eliminar estas interferencias.
+
+En competición, si el mosaico no está centrado en el frame, ajustar estos
+valores tras verificar con el stream Wi-Fi.
+
+5.2 FILTRO DE TAMAÑO (MASA MÍNIMA DE COLOR)
+─────────────────────────────────────────────
+Dentro de cada zona de muestreo (40×30 = 1200 píxeles totales), se cuenta
+cuántos píxeles son "de interés". Un píxel es de interés si:
+
+  (max_canal - min_canal) > 30   →  Tiene saturación (no es gris/neutro)
+  O bien: max_canal > 160        →  Es muy brillante (podría ser blanco)
+
+  FILTRO_MIN_PIXELES_VALIDOS = 50
+
+Si la celda tiene MENOS de 50 píxeles de interés de los 1200 disponibles
+(< 4.2% del área), se considera que la celda apunta al fondo vacío o a
+un área de transición entre piezas, y se descarta.
+
+¿Por qué 50? Es un umbral conservador que:
+  - Acepta piezas pequeñas o parcialmente visibles.
+  - Rechaza el ruido de sensor (speckle noise) que genera 5-15 px.
+  - Rechaza las líneas de separación (grout) entre mosaicos.
+
+Para mosaicos más grandes en la imagen, este valor puede aumentarse a 100-150
+para mayor selectividad.
+
+5.3 DIAGRAMA DE DECISIÓN POR CELDA:
+
+  [Celda analizada]
+         │
+         ▼
+  ¿Centro_X entre 20 y 300?
+    NO → Descartada (fondo de borde)
+    SÍ ↓
+  ¿pixValidos >= 50?
+    NO → Descartada (fondo vacío o ruido)
+    SÍ ↓
+  Clasificar color → ¿Resultado != NO_RECONOCIDO?
+    NO → Celda marcada como inválida
+    SÍ → Celda válida, añadir a lista de objetos
+
+
+================================================================================
+SECCIÓN 6: ORDENAMIENTO DE IZQUIERDA A DERECHA
+================================================================================
+
+Tras el filtrado, los objetos válidos se ordenan por su coordenada X
+(centroX) de menor a mayor, lo que corresponde a de izquierda a derecha
+en la imagen.
+
+ALGORITMO: Insertion Sort
+  - Se escogió sobre QuickSort o BubbleSort porque:
+    1. El número de objetos es muy pequeño (máximo 9 en una cuadrícula 3×3).
+    2. Insertion Sort tiene muy poco overhead y no requiere memoria extra.
+    3. Es estable: si dos objetos tienen el mismo X (poco probable), mantiene
+       su orden relativo original.
+
+PSEUDOCÓDIGO:
+  para i = 1 hasta N-1:
+    key = lista[i]
+    j = i - 1
+    mientras j >= 0 Y lista[j].centroX > key.centroX:
+      lista[j+1] = lista[j]
+      j = j - 1
+    lista[j+1] = key
+
+EJEMPLO:
+  Objetos detectados (antes de ordenar):
+    - Celda [0,2]: X=253, Color=VERDE
+    - Celda [0,0]: X=67,  Color=AZUL
+    - Celda [0,1]: X=160, Color=BLANCO
+    - Celda [1,0]: X=67,  Color=AMARILLO
+    - Celda [1,2]: X=253, Color=AZUL
+
+  Después de ordenar por X:
+    1. X=67,  Color=AZUL      (columna izquierda, fila superior)
+    2. X=67,  Color=AMARILLO  (columna izquierda, fila inferior)
+    3. X=160, Color=BLANCO    (columna central)
+    4. X=253, Color=VERDE     (columna derecha, fila superior)
+    5. X=253, Color=AZUL      (columna derecha, fila inferior)
+
+NOTA: Para distinguir objetos de la misma columna pero distinta fila,
+el ordenamiento secundario podría ser por Y. En la implementación actual
+se envían en el orden en que aparecen en el array (fila primero, luego columna).
+Si el maestro necesita la matriz completa 3×3, puede reconstruirla a partir
+de los IDs de color en orden de celda (fila 0 col 0, fila 0 col 1, etc.).
+
+
+================================================================================
+SECCIÓN 7: PROTOCOLO I2C - MAPA DE BITS Y TRAMA
+================================================================================
+
+7.1 CODIFICACIÓN DE COLORES
+────────────────────────────
+┌──────────────────┬────────┬──────────────────────────────────────┐
+│ Color            │ ID     │ Descripción                           │
+├──────────────────┼────────┼──────────────────────────────────────┤
+│ NO_RECONOCIDO    │  0x00  │ Celda vacía o fondo                   │
+│ AZUL             │  0x01  │ Pieza azul WRO                        │
+│ AMARILLO         │  0x02  │ Pieza amarilla WRO                    │
+│ VERDE            │  0x03  │ Pieza verde WRO                       │
+│ BLANCO           │  0x04  │ Pieza blanca WRO                      │
+│ ERROR            │  0xFF  │ Sin datos disponibles (Slave mode)    │
+│ ERROR TOTAL      │  0xEE  │ Escaneo fallido, enviado por Master   │
+└──────────────────┴────────┴──────────────────────────────────────┘
+
+7.2 FORMATO DE TRAMA I2C
+─────────────────────────
+La trama completa que se envía al maestro tiene este formato:
+
+  Byte 0 : 0xAB          → Header de sincronización (identifica inicio)
+  Byte 1 : N             → Número de objetos detectados (0-9)
+  Byte 2 : COLOR_1       → ID del primer objeto (más a la izquierda)
+  Byte 3 : COLOR_2       → ID del segundo objeto
+  ...
+  Byte N+1: COLOR_N      → ID del último objeto
+  Byte N+2: CHECKSUM     → XOR de todos los bytes anteriores
+
+EJEMPLO REAL (3 objetos: AZUL, BLANCO, AMARILLO):
+  Trama hex: AB 03 01 04 02 AE
+  Desglose:
+    0xAB = Header
+    0x03 = 3 objetos
+    0x01 = AZUL
+    0x04 = BLANCO
+    0x02 = AMARILLO
+    0xAE = 0xAB XOR 0x03 XOR 0x01 XOR 0x04 XOR 0x02 = 0xAE (checksum)
+
+7.3 VERIFICACIÓN DE CHECKSUM EN EL MAESTRO
+────────────────────────────────────────────
+El maestro debe verificar el checksum así:
+
+  uint8_t check = 0;
+  for (int i = 0; i < N+2; i++) {   // Todos excepto el último byte
+    check ^= trama[i];
+  }
+  if (check == trama[N+2]) → Datos válidos
+  else                     → Solicitar retransmisión
+
+7.4 MODOS DE OPERACIÓN I2C
+────────────────────────────
+MODO A - ESP32-CAM como SLAVE (recomendado para WRO):
+  - El maestro (Arduino/LEGO) controla cuándo leer.
+  - El ESP32-CAM prepara los datos y espera en onI2CRequest().
+  - El maestro hace Wire.requestFrom(0x42, cantidad_bytes).
+  - Ventaja: El maestro controla el timing de toda la misión.
+
+MODO B - ESP32-CAM como MASTER temporal:
+  - El ESP32-CAM envía activamente cuando termina el escaneo.
+  - Usa Wire.beginTransmission(dirección_maestro) → Wire.write() → endTransmission().
+  - Ventaja: El ESP32-CAM notifica al maestro sin que este tenga que preguntar.
+
+El código actual implementa AMBOS modos. En producción, elegir uno según
+la arquitectura del robot y comentar el otro.
+
+7.5 SECUENCIA DE COMUNICACIÓN COMPLETA (Modo Slave):
+──────────────────────────────────────────────────────
+
+  MAESTRO                          ESP32-CAM (Slave 0x42)
+     │                                    │
+     │── GPIO/I2C: "Inicia escaneo" ───→  │
+     │                                    │ [Ejecuta PASOS 3-9]
+     │                                    │ [Prepara buffer con colores]
+     │                                    │ [datos_listos = true]
+     │                                    │
+     │── Wire.requestFrom(0x42, N) ────→  │
+     │                            ←───── │ onI2CRequest(): envía trama
+     │                                    │
+     │ [Verifica checksum]                │
+     │ [Procesa colores del mosaico]      │
+     │                                    │
+
+
+================================================================================
+SECCIÓN 8: MODO DE AHORRO DE ENERGÍA
+================================================================================
+
+Al completar la subrutina, el sistema libera todos los recursos:
+
+ACCIONES EN ORDEN:
+  1. httpd_stop() → Detiene el servidor HTTP de streaming (libera socket TCP)
+  2. esp_camera_deinit() → Libera el framebuffer (~200 KB de PSRAM) y apaga
+                            el sensor OV2640/OV3660 (reduce consumo ~80 mA)
+  3. WiFi.disconnect() + WiFi.mode(WIFI_OFF) → Desconecta el radio Wi-Fi
+                                                (reduce consumo ~120 mA)
+
+CONSUMO ESTIMADO:
+  - En operación normal (cámara + Wi-Fi): ~300-350 mA @ 3.3V ≈ 1.0 W
+  - En modo ahorro (solo I2C activo):     ~30-50 mA  @ 3.3V ≈ 0.15 W
+
+MODO LIGHT SLEEP (Opcional, descomentar en código):
+  esp_light_sleep_start() suspende la CPU pero mantiene la RAM y el I2C.
+  Para despertar, conectar una señal de wake-up al GPIO 33 o usar un timer.
+  Consumo en Light Sleep: ~0.8 mA @ 3.3V.
+
+  Para habilitar el wake-up por GPIO:
+    esp_sleep_enable_ext0_wakeup(GPIO_NUM_33, 1);  // Despertar con flanco subida
+    esp_light_sleep_start();
+
+
+================================================================================
+SECCIÓN 9: CALIBRACIÓN EN CANCHA
+================================================================================
+
+PROCEDIMIENTO ANTES DE CADA PARTIDA:
+
+PASO A - Activar el stream Wi-Fi y abrir en el navegador:
+  http://[IP_DEL_ESP32]
+  Verificar que el video sea claro y el mosaico esté centrado.
+
+PASO B - Observar el Serial Monitor (115200 baudios) durante el escaneo.
+  Buscar líneas como:
+    Celda [0,0] X=67: RGB(195,190,185) px=980 → ✅ BLANCO
+
+PASO C - Si los colores se clasifican incorrectamente, ajustar los umbrales:
+
+  ESCENARIO: Amarillo detectado como NO_RECONOCIDO
+    → Bajar THR_YELLOW_B_MAX (de 90 a 110)
+    → Verificar que R y G promedios superen THR_YELLOW_R_MIN y G_MIN
+
+  ESCENARIO: Blanco detectado como AMARILLO
+    → Bajar THR_WHITE_DIFF (de 45 a 35) para ser más exigente con la
+      "neutralidad" del blanco
+
+  ESCENARIO: Verde y Azul confundidos
+    → Aumentar THR_BLUE_MARGIN y THR_GREEN_MARGIN (de 40-50 a 60-70)
+
+  ESCENARIO: Detección intermitente (algunas celdas aparecen y desaparecen)
+    → Bajar FILTRO_MIN_PIXELES_VALIDOS (de 50 a 30)
+    → Verificar que el robot esté estático y la cámara no vibre
+
+PASO D - Ajustar la posición del robot hasta que:
+  - Las 3 columnas del mosaico estén entre X=50 y X=270 en el frame.
+  - Las celdas muestren pixValidos > 200 (zona de muestreo bien cubierta).
+
+PASO E - Si la iluminación es muy diferente a lo esperado:
+  - Ajustar set_aec_value (exposición): valores entre 200-1200.
+  - Ajustar set_agc_gain (ganancia): valores entre 0-30.
+  - Ajustar set_brightness: valores entre -2 y 2.
+
+
+================================================================================
+SECCIÓN 10: TABLA DE ERRORES Y SOLUCIONES
+================================================================================
+
+┌─────────────────────────────────┬───────────────────────────────────────────┐
+│ Síntoma                         │ Causa probable y solución                  │
+├─────────────────────────────────┼───────────────────────────────────────────┤
+│ La cámara devuelve frames nulos │ Fallo de alimentación. Verificar que la    │
+│ (esp_camera_fb_get() = NULL)    │ fuente de 5V entregue al menos 500 mA.     │
+│                                 │ Reiniciar el ESP32-CAM.                    │
+├─────────────────────────────────┼───────────────────────────────────────────┤
+│ I2C Error código 2 (NACK       │ Dirección del esclavo incorrecta o el      │
+│ en dirección)                   │ maestro y el esclavo tienen velocidades    │
+│                                 │ distintas. Verificar 0x42 y 400 kHz.       │
+├─────────────────────────────────┼───────────────────────────────────────────┤
+│ I2C Error código 3 (NACK       │ Fallo de pull-up. Verificar resistencias    │
+│ en datos)                       │ de 4.7 kΩ en SDA y SCL hacia 3.3V.        │
+├─────────────────────────────────┼───────────────────────────────────────────┤
+│ Todo aparece como               │ Umbral THR_WHITE_MIN muy bajo. La luz de   │
+│ NO_RECONOCIDO                   │ la cancha es más tenue de lo esperado.      │
+│                                 │ Bajar umbrales o aumentar exposición.       │
+├─────────────────────────────────┼───────────────────────────────────────────┤
+│ El sistema se congela tras      │ Frame no liberado. Verificar que SIEMPRE   │
+│ algunos frames                  │ se llama esp_camera_fb_return(fb).          │
+├─────────────────────────────────┼───────────────────────────────────────────┤
+│ Colores confundidos bajo luz    │ Recalibrar en las condiciones reales del    │
+│ fluorescente del evento         │ evento. La luz fluorescente reduce la        │
+│                                 │ saturación de amarillo y verde.             │
+├─────────────────────────────────┼───────────────────────────────────────────┤
+│ El stream Wi-Fi no carga        │ Verificar que el router esté en la misma   │
+│ en el navegador                 │ red. El servidor corre en puerto 80 (HTTP). │
+│                                 │ Abrir http://[IP], no https://.             │
+├─────────────────────────────────┼───────────────────────────────────────────┤
+│ esp_camera_init falla           │ Sensor no compatible o pines mal definidos. │
+│ (error 0x105 o similar)         │ Verificar que el módulo es AI-Thinker.      │
+│                                 │ Revisar definición de pines en el código.   │
+└─────────────────────────────────┴───────────────────────────────────────────┘
+
+================================================================================
+FIN DEL DOCUMENTO
+================================================================================
+Versión: 2.0 | WRO RoboMission 2026 | ESP32-CAM AI-Thinker
